@@ -1,219 +1,162 @@
 # Results
 
-Measured 2026-12-24 on the PC (16 vCPU, 15 GB RAM, Docker 29.8). Other agents used the machine at the same time, so times
-and throughput are rough. Versions are the newest stable ones on that day, from Packagist, PECL, php.net and GitHub;
-documentation was read in Context7 and in the installed source.
-
-| PHP | Laravel | FrankenPHP | PostgreSQL | OpenTelemetry SDK / OTLP exporter | ext-protobuf | PHPUnit | Larastan | Pint | dbmate |
-|---|---|---|---|---|---|---|---|---|---|
-| 8.5.14 | 13.49.0 | 1.14.2 | 18.7 | 1.21.0 / 1.8.0 | 5.37.1 | 13.5.5 | 3.16.0 | 1.33.0 | 2.39.0 |
-
-**PHP 8.5 and not 8.6.** Laravel 13 supports 8.6 (8.6.1 is of 2026-12-17), and ext-redis and ext-opentelemetry build on it.
-The stable ext-rdkafka 6.0.5, of 2024-11-04, does not: `implicit declaration of function 'XtOffsetOf'`. The fix is merged there
-but not released (issue 644). catalog will need this extension for `seller.events`.
+Measured 2026-12-24 on the PC (16 vCPU, 15 GB RAM, Docker 29.8), which other containers used at the same time, so times are
+rough. The code is a copy of `pricing` at commit `a6dcb3a`, renamed, with one change (below). Versions, the choice of every
+tool and the review of this shape are in `pricing/RESULTS.md` and were not repeated. `db/` is the one of the Laravel version,
+byte for byte, because its migrations already ran on `catalog_db`; the types generated from it equal those of `pricing`.
 
 ## Tests
 
-First run against a Laravel without this code: 24 tests, 23 failed (`Expected 202 but received 404`, no problem+json, the app
-role may delete from `schema_migrations`, ...). The tests of the server process were written afterwards. Now:
+The tests came with the copy, so there was no red run against an empty application.
 
-    $ composer check
-    PASS  34 files            (Pint)
-    [OK] No errors            (PHPStan, level 8, also on the tests)
-    OK (47 tests, 349 assertions)   Time: 00:21
+    $ npm run check
+    Found 0 warnings and 0 errors.
+    ℹ tests 39   ℹ pass 39   ℹ fail 0   ℹ duration_ms 28590
 
-The 47th test and its fix came after the review: a request without a database answers 503, before it was 500.
+37 are from `pricing`, 2 are new. `npm audit`: 0 vulnerabilities.
 
-`composer audit`: no advisories. `actionlint` accepts `ci.yml`, and its commands ran on the PC in a clean copy. The outbox
-migration contains `infra/relay/schema/outbox.sql` byte for byte.
+**One change to the copy.** Nest accepts a form as well as JSON, and ignores a body of any other type. Compared with the Laravel
+version, a ping sent as a form was stored and answered 202, a text body got 422, and `null` and `"x"`, which are JSON, got 400.
+Both new tests were red (`202 !== 400`, `400 !== 422`). Now `main.ts` reads every body as JSON: not JSON is 400, JSON that is no
+ping is 422. **`pricing` still has this fault.**
 
-**Do the tests notice a defect?** Eighteen were made on purpose, one at a time. Seventeen turned a test red: aggregate id from
-the request, no row lock, event outside the transaction, unknown fields or query parameters accepted, broken JSON read as empty,
-exception text sent to the client, query values in the log, sample route in production, `schema_migrations` writable, no down
-migration, user agent in a span, no pause after a failed export, default export timeout, no connect timeout, secret in the
-configuration, health check through PHP. Not noticed: a `grace_period` of 1 ms, because FrankenPHP waits for running PHP
-threads anyway.
+**Do the tests notice a defect?** Made on purpose, one at a time:
 
-Real defects found by the tests: a missing `APP_ENV` stopped the process without any message; the first requests after a
-collector failure waited a full second; FrankenPHP answered 503 and 400 in plain text.
+| Defect                                             | Result                                                         |
+| -------------------------------------------------- | -------------------------------------------------------------- |
+| event type `pricing.dev.pinged` in the service     | does not compile: `not assignable to type 'catalog.${string}'` |
+| the same, with the type in `outbox.ts` changed too | red: stores the row and its event                              |
+| aggregate id from the request instead of the row   | red: uses one aggregate id however the client writes the uuid  |
+| event inserted outside the transaction             | red: gives parallel pings of one id versions without gaps      |
+| only `application/json` is read, strictly          | red: both new tests                                            |
+| unknown fields accepted                            | red: refuses unknown and wrong fields                          |
+| `traceparent` missing in the generated types       | red: `database.types.ts` matches the migrations                |
+
+The event outside the transaction is noticed only by the parallel test. "Stores nothing when the event
+cannot be stored" stays green, because the failed insert still rolls the row back.
 
 ## On the shared stack
 
-    $ POST http://catalog:8080/dev/ping {"id":"54ff3a1d-..."}
-    202 {"id":"54ff3a1d-bfd2-429f-a255-9dcb9985b644","version":2}
+    $ POST http://catalog:8080/dev/ping {"id":"4b63c747-..."}
+    202 {"id":"4b63c747-9a0d-4712-9163-e3fc8c319c53","version":2}
 
-    outbox 2 | catalog.dev.pinged | 54ff3a1d-... | 2 | {"id": "54ff3a1d-...", "version": 2}
-             | 00-6b074e1960b849d759cf3abe0882f9b6-551f89062eab1372-03
+    outbox 408 | catalog.dev.pinged | 4b63c747-... | 2 | {"id": "4b63c747-...", "version": 2}
+               | 00-c6e2032372c33a9d69c5e346a4019d57-f489ce4a4657b74a-01
+               | created 09:14:05.413 | published 09:14:05.476
 
-    $ GET http://jaeger:16686/api/traces/6b074e1960b849d759cf3abe0882f9b6
-    551f89062eab1372 parent -                POST /dev/ping   8.6ms  http.request.method=POST http.route=/dev/ping
-    ba89037cf32353c2 parent 551f89062eab1372 INSERT dev_ping  0.5ms  db.system.name=postgresql db.collection.name=dev_ping
-    20977b5033a906c5 parent 551f89062eab1372 SELECT dev_ping  0.4ms
-    d92a8176331fd346 parent 551f89062eab1372 UPDATE dev_ping  0.2ms
-    f992e3a097e5b134 parent 551f89062eab1372 INSERT outbox    0.5ms
+    $ GET http://jaeger:16686/api/traces/c6e2032372c33a9d69c5e346a4019d57
+    f489ce4a4657b74a parent -                POST /dev/ping             2.9ms  http.request.method=POST http.route=/dev/ping
+    ac2bde9ad1453f5c parent f489ce4a4657b74a pg-pool.connect            0.2ms
+    2946ac6489cd162b parent f489ce4a4657b74a pg.query:BEGIN catalog_db  0.2ms
+    0df648dedfb71f83 parent f489ce4a4657b74a pg.query:INSERT catalog_db 0.4ms
+    d66e5e3b26c560a5 parent f489ce4a4657b74a pg.query:INSERT catalog_db 0.3ms
+    fdca71ee30b318d1 parent f489ce4a4657b74a pg.query:COMMIT catalog_db 0.7ms
 
-The last byte of the `traceparent` is 03: sampled, and a random trace id (W3C Trace Context level 2). The collector removed no
-attribute. This Jaeger address shows the status code as `http.status_code`; the service sends `http.response.status_code`.
+The relay was running and marked every event as published.
 
-200 parallel pings of one new id: 200 answers 202, slowest 0.7 s. In the outbox, ordered by `id`:
+200 parallel pings of one new id: 200 answers 202 with 200 different versions, slowest 0.41 s. In the outbox, ordered by `id`:
 
-     events | distinct_versions | min | max | out_of_order | row_version
-        200 |               200 |   1 | 200 |            0 |         200
+     events | distinct_versions | min | max | out_of_order | row_version | published
+        200 |               200 |   1 | 200 |            0 |         200 |       200
 
-| Measured | Value |
-|---|---|
-| Image | 291 MB on disk: 87 MB FrankenPHP and PHP, 72 MB libraries, 29 MB `vendor`; migration image 136 MB |
-| Start until healthy | 1.2 s, with one health check per second |
-| `up --build --wait` after the PHP extensions are built | 8 to 16 s |
-| Memory (`docker stats`), limit 256 MiB | 25 MiB before the first request, 65 MiB after 200 pings |
-| CPU, idle, with the health check that starts a PHP process every 10 s | 255 ms in 60 s, 0.4 % of one core |
-| `docker stop` | 0.25 s, exit code 0; a running request is finished first |
-| Ping, 2 CPUs, tracing on | 220 to 285 requests per second with 5 clients; median 8 ms with one client |
-| First request after a start | 0.2 s, while PHP compiles the code |
+The Laravel numbers come from the RESULTS.md of commit `3bd3aac`: same machine, same day, same stack, same limits, but **not
+measured side by side**.
 
-## Which server
+| Measured                                            | NestJS                                                    | Laravel                         |
+| --------------------------------------------------- | --------------------------------------------------------- | ------------------------------- |
+| Image                                               | 319 MB                                                    | 291 MB                          |
+| Migration image                                     | 136 MB                                                    | 136 MB                          |
+| Process start until it listens                      | 0.5 s                                                     | not measured                    |
+| Start until healthy, one check per second           | 1.2 s                                                     | 1.2 s                           |
+| `up --build --wait`                                 | 11 s first, 6 s after a code change, 2.4 s unchanged      | 8 to 16 s                       |
+| Memory after 5 minutes without pings, limit 256 MiB | 51 MiB                                                    | 25 MiB before the first request |
+| Memory after the 200 pings                          | 63 MiB at once, 59 MiB after 3 minutes                    | 65 MiB                          |
+| CPU, idle, with the health check every 10 s         | 0.29 s in 60 s (includes one start of Node.js to read it) | 0.26 s in 60 s                  |
+| 200 parallel pings of one id, slowest               | 0.41 s                                                    | 0.7 s                           |
+| `docker stop`                                       | 0.28 s, exit code 0                                       | 0.25 s, exit code 0             |
 
-The same application, 5 processes or threads, 2 CPUs, 256 MB, uid 10001, read-only, no capabilities. Pings per second with 5
-clients, before the exporter was tuned:
+The limit stays 256 MiB: `pricing` was seen at 116 MiB, and a health check adds a second small process. No `/tmp` is needed.
 
-| | php-fpm + nginx | FrankenPHP classic | FrankenPHP + Octane |
-|---|---|---|---|
-| Pings per second | 173 | 160 | 353 |
-| Median with 1 client | 9.2 ms | 10.0 ms | 3.0 ms |
-| `/healthz` through Laravel, per second | 570 | 489 | 2490 |
-| Memory idle / after load | 45 / 49 MiB | 54 / 62 MiB | 87 / 107 MiB |
-| Images | 217 + 103 MB, with shell | 290 MB, no shell | 291 MB, no shell |
-| Containers | 2 | 1 | 1 |
-| Bob sees after 12 requests of Alice | nothing | nothing | Alice in static variables, in `ini_set` and in the settings of the database session |
-| Database frozen while idle (`docker pause`) | 500 after 2 s | 500 after 2 s | a thread with an open connection hangs until the database is back |
-| Database frozen during a query | killed after 10 s, HTML 502 | 500 when the database is back | same |
-| One step allocates more than the hard memory limit | that request gets 502, others go on | **the process ends, all running requests are lost** | same |
-| SIGTERM during a request | finished, exit 0 | finished, exit 0 | finished |
-| Database host gone during a query (packets dropped) | not tried | 500 after 11.3 s, by TCP keepalive | not tried |
-| Extra needs | second image and its error pages in HTML | none | the package, and an `APP_KEY` secret for encryption nobody uses |
+## Outages, on a throwaway database
 
-**FrankenPHP in classic mode.** Every request starts from zero, which matters most in `seller`, where a value left from another
-shop would be a security hole. One container and one process are simpler than two, and all answers can be JSON. It costs two to
-three times the CPU of Octane. If the CPU or the 6 ms ever matter, Octane is a package, a `worker` line in the Caddyfile, an
-`APP_KEY` and a review of all static state. RoadRunner and Swoole were not tried: they are Octane too, with the same state.
+Eight pings of different ids at once, the built image, limits as in production:
 
-What was done about the weak points:
+| State                   | Pings                                         | `/readyz`     | `/healthz` |
+| ----------------------- | --------------------------------------------- | ------------- | ---------- |
+| normal                  | 202 in 36 to 62 ms                            | 200           | 200        |
+| frozen (`docker pause`) | 503: three after 2 s, five after 6 s          | 503 after 1 s | 200        |
+| running again           | 202 in 20 to 40 ms, no restart of the service | 200           | 200        |
+| stopped                 | 503 in 21 to 49 ms                            | 503           | 200        |
+| restarted               | 202 (three pings), no restart of the service  | not asked     | not asked  |
 
-- The hard memory limit is six times `memory_limit` instead of twice. A request takes 4 MB of the 32 MB. The case remains.
-- A request that finds no free thread within 3 s gets 503. Without a limit it would wait in line.
-- **A client that sends its body slowly holds a thread**; five of them blocked the service until `read_body` ended it, now
-  after 3 s. nginx would collect the body first. The service must stay behind the BFF.
-- The Docker image of FrankenPHP does not start with `no-new-privileges`, because the binary has a file capability.
-  `setcap -r` in the Dockerfile removes it.
-- The Debian image of PHP contains a compiler, so the final image starts from distroless, as FrankenPHP documents.
+| State                                                   | Result                                                                                                                                          |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| row locked for 12 s, six pings of it                    | five get 500 after 5 s (PostgreSQL ends the statement), one 503 after 2 s (no free connection); `/healthz` 200 in 8 ms, `/readyz` 503 after 1 s |
+| the same with one ping, and `docker stop`               | the ping gets its 500, stop after 5.1 s, exit code 0                                                                                            |
+| collector drops packets, 300 pings one after another    | median 3.2 ms, slowest 39 ms                                                                                                                    |
+| **the same, then `docker stop`**                        | **8.3 s, exit code 1**, log line `A request did not end in time`                                                                                |
+| collector refuses connections, 300 pings, `docker stop` | 1.5 s, exit code 0                                                                                                                              |
 
-**No config or route cache.** It gave 2 and 14 % in two runs, would freeze `APP_ENV` in the image, and `config:cache` writes
-every setting to a file. The database URL is read when connecting and is not in the configuration at all.
+The bold line is a fault that `pricing` shares, because the code is the same. All requests had ended; what did not end is the
+sending of traces: they go in groups of 512, and each group waits 2 s for the collector. The comment in `main.ts` and the
+README count 2 s for all of them. It stays below the 10 s of the contract and loses only traces, but the exit code and the log
+line are wrong. Not fixed here, so that all services get the same fix.
 
-## Tracing
+## Compared with the Laravel version
 
-Pings per second, FrankenPHP classic, 5 clients, 2 CPUs:
+28 requests were sent to the Laravel container before it was replaced and to the new one afterwards. Same status for all inputs
+that the contract names, apart from what follows.
 
-| | per second | |
-|---|---|---|
-| no spans | 314 | |
-| spans, not sent | 263 | |
-| **manual spans, ext-protobuf** | 261 | chosen: 5 spans |
-| manual spans, own exporter with `json_encode`, 40 lines | 298 | more code to own |
-| manual spans, protobuf in PHP | 174 | |
-| ext-opentelemetry with the Laravel and PDO packages | 70 | 22 spans |
+**A Laravel test covered it, and the answer is different now:**
 
-The automatic packages also record `url.full`, `client.address`, `user_agent.original`, `db.query.text`, and `exception.message`,
-which the platform forbids. Manual spans are about 100 lines. They do not show connecting, `COMMIT` or a failed query; the
-request span is then an error and the log has the SQLSTATE.
+| Behaviour                                | Laravel                                                  | NestJS                                                                                  |
+| ---------------------------------------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `GET /dev/ping` (wrong method)           | 405 with `Allow: POST`                                   | 404                                                                                     |
+| `GET /..%2f..%2fetc/passwd`              | 400                                                      | 404                                                                                     |
+| Text for an unknown field                | `version: The version field is prohibited.`              | `Unrecognized key: "version"`, without the prefix `version: `                           |
+| `id` sent as query parameter, empty body | names the missing field and the parameter                | names only the parameter                                                                |
+| All five workers or connections busy     | the next request, also `/readyz`, gets 503 after 3 s     | `/readyz` 503 after 1 s, a ping 503 after 2 s; what needs no database goes on           |
+| Database spans                           | `INSERT dev_ping`, `SELECT dev_ping`, ... with the table | `pg.query:INSERT catalog_db`, without the table, but with connect, `BEGIN` and `COMMIT` |
+| Attributes of the request span           | exactly three                                            | also `server.address`, `server.port` and names of attributes the collector removed      |
+| Last byte of `traceparent`               | 01 or 03                                                 | 01                                                                                      |
 
-Spans are sent after the client has its answer, but the thread is busy until they are sent. With the collector dropping
-packets (`iptables -j DROP` in its network namespace):
+**A Laravel test covered it, and no NestJS test does:**
 
-| | |
-|---|---|
-| SDK defaults (10 s, 3 retries), 12 requests, 5 at a time | 5 answers, then 503 for the other 7: every thread waits |
-| 0.5 s, no retry, 30 s pause after a failure: the same 12 requests | 12 answers, slowest 0.6 s |
-| own settings, under load, first 5 s | 285 per second, slowest 0.54 s |
-| next 5 s | 260 per second, slowest 58 ms |
-| collector back, 32 s later, 50 pings | 48 traces arrive |
+- A failed request marks its span as an error. Not checked. An unknown path is not used as a span name: seen in Jaeger (`GET`).
+- A collector that drops packets does not slow requests down. Measured once, see above.
+- `/healthz` answers while all workers are busy, and a query that hangs during SIGTERM ends with 500 and exit code 0. Measured
+  once. The NestJS test for a hanging request sends half a body and gets exit code 1 after 8 s.
+- `APP_ENV` missing and `OTEL_EXPORTER_OTLP_ENDPOINT` missing stop the service. Checked by hand: exit code 1, one JSON line that
+  names the setting.
+- `/readyz` answers 200 with `APP_ENV=production` (checked by hand), and a 503 does not contain the address of the database (seen
+  in the outage run).
+- The text of a missing model stays inside, and `config:cache` holds no secret: both are about Laravel, nothing to compare.
 
-So one collector failure costs up to 5 requests half a second, and later one thread half a second every 30 s. Traces of the
-pause are lost.
+**No Laravel test covered it, but the comparison showed it:**
 
-## PHPUnit, not Pest
+| Request                                             | Laravel                                      | NestJS                                                                |
+| --------------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------- |
+| Body between 100 kB and 1 MB                        | read                                         | 413                                                                   |
+| JSON with content type `text/plain`                 | 400                                          | read as JSON                                                          |
+| Unknown query parameter on `/healthz` and `/readyz` | 200                                          | 422, as the contract says                                             |
+| `POST /healthz`                                     | 200                                          | 404, **without `trace_id`**                                           |
+| `GET /%zz`                                          | 400 in plain text                            | 400 as problem+json                                                   |
+| `detail` of a 400 for the body                      | `The body is not JSON`                       | text of the parser, which quotes the first characters the client sent |
+| Titles of 413 and 422                               | `Content Too Large`, `Unprocessable Content` | the older names `Payload Too Large`, `Unprocessable Entity`           |
+| `Content-Type` of a 200                             | `application/json`                           | `application/json; charset=utf-8`                                     |
 
-Laravel's own skeleton uses PHPUnit. With Larastan it installs 29 packages against 45 with Pest. Tests run on PostgreSQL with
-the real rights: they log in as superuser and switch with `SET SESSION AUTHORIZATION catalog_app`, so the transaction of a test
-can be rolled back and the test can still look into `outbox`.
+A 503 of `/readyz` has no `trace_id` in NestJS, because health checks are not traced. The Laravel code does not trace `/readyz`
+either.
 
-## Trial: queues and Horizon on redis-state
+## Secret scan
 
-Not in the skeleton. Horizon 5.52.0 with phpredis 6.4.0 and predis 3.8.2, as Redis user `catalog`, prefix `catalog:`; the user
-may not use `SCAN`, `KEYS`, `RANDOMKEY` and the dangerous commands.
-
-Works: dispatch, delay, retry with backoff, `queue:work`, `queue:monitor`, `queue:clear`, `queue:restart`, locks, throttling, the
-Horizon process with its four workers (133 MiB), `horizon:status`, `snapshot`, `pause`, `clear`, `forget`, and the data of the
-dashboard. The pages of the dashboard were not opened. SIGTERM during a job: the job ended, exit 0, 2.4 s.
-
-| Does not work | phpredis | predis |
-|---|---|---|
-| `horizon:clear-metrics` (`SCAN`) | **says "cleared" and leaves the keys** | `NOPERM` |
-| sizes and jobs over all queues, `allPendingJobs()` and similar (`KEYS`) | `TypeError` | `NOPERM` |
-| `Cache::flush()` (`FLUSHDB`) | `NOPERM` | `NOPERM` |
-| `Redis::keys()`, `Redis::scan()` | **return `false`, no exception** | `NOPERM` |
-
-Nothing of this is needed to run jobs, so the rights can stay. Three settings are required: `HORIZON_PREFIX=catalog:horizon:`,
-the prefix `catalog:` for Redis, and a cache store on Redis, because the worker reads its restart signal from the cache and the
-framework default is a database table. Failed jobs need `failed.driver = null`, or a table through dbmate.
-
-## Trial: a Kafka consumer in PHP (ADR 0009)
-
-Not in the skeleton. Throwaway Kafka 4.4.0, SCRAM-SHA-512, ACLs as on the platform, group `catalog.worker`.
-
-| | Version | Released |
-|---|---|---|
-| ext-rdkafka | 6.0.5 | 2024-11-04; the project is active, 7.0.0alpha1 exists |
-| librdkafka, from Debian 13 | 2.8.0 | the newest is 2.16.0, of 2026-10-06 |
-| mateusjunges/laravel-kafka | 3.0.0 | 2026-12-11, needs ext-rdkafka 6 |
-
-    $builder = Kafka::consumer(['seller.events'], 'catalog.worker')
-        ->withBrokers('kafka:9092')
-        ->withSasl(username: 'catalog', password: $password, mechanism: 'SCRAM-SHA-512', securityProtocol: 'SASL_PLAINTEXT')
-        ->withAutoCommit(false)
-        ->withOptions(['auto.offset.reset' => 'earliest'])
-        ->withHandler(function (ConsumerMessage $message, $consumer) { /* store */ $consumer->commit($message); });
-
-    start partition=0 offset=0 key=shop-1 body={"shop_id":"9"} headers={"event_id":"0197a0e4-...","type":"seller.shop.approved",
-      "version":"3","traceparent":"00-4bf9...-01","raw":"bytes:00ff01"}
-    done offset=0
-
-| Tried | Result |
-|---|---|
-| Header with the bytes 00 ff 01 | arrives unchanged, as a PHP string |
-| `docker kill` during a handler | not committed; read again by a new consumer after 43 s, the default session timeout |
-| SIGTERM during a 3 s handler | handler ends, offset committed, group left, exit 0 after 1.9 s; idle 0.3 s |
-| Handler throws | the process ends with exit 1, nothing committed, the next start reads the same message |
-| Body that is not JSON | the same |
-| 4 retries with backoff, then `withDlq` and `skipFailedMessages` | 5 tries, copy in `catalog.dlq` with the original headers, goes on |
-| Wrong password | logs the error and tries again for ever; the process does not end |
-| Cost | 4 MB of image, 32 MiB of memory |
-
-**It works and can be used.** What the first consumer has to add:
-
-- The dead letter of the package names its headers `laravel-kafka::...` and copies the text of the exception. Our contract wants
-  `dlq_reason` and never a quote, so publish the dead letter ourselves.
-- With `skipFailedMessages` a database outage also ends in the dead letter topic after the retries. Use its closure to tell the two
-  apart.
-- librdkafka writes its own log lines, not JSON, unless a log callback is set.
-- The package reads a restart signal from the cache, so it needs a cache store that exists.
-- Its documentation in Context7 still shows the arguments of version 2 (`mechanisms`).
+The scan reads every commit, so the exception for a line of the deleted PHP tests has to stay. Betterleaks 2.0.3 with the flags of
+`infra/ci/scan/scan.py`, in a throwaway clone with the new files committed: 1 finding without that entry
+(`tests/TestDatabase.php:49`, commit `5b32073`), 0 with it.
 
 ## Not proven
 
-- The way through the relay and Kafka to a consumer: catalog is not in `relay-sources.json` yet. The rows wait in `outbox`.
-- `ci.yml` has not run on GitHub.
-- There is no limit for a database process that is frozen, not gone, while a query runs: that thread waits until it is back,
-  and `docker stop` would then need SIGKILL.
-- Long load, and memory over days. TLS to PostgreSQL. Uploads.
-- Memory of many threads that all take their 32 MB.
+- That a consumer reads `catalog.events`: the relay marked the events as published, but nobody read the topic.
+- `ci.yml` and `security.yml` have not run on GitHub with this code. `ci.yml` is the file of `pricing`.
+- Load, memory under load and over days, TLS to PostgreSQL, uploads.
+- Whether NestJS or Laravel is faster: no side by side run, and throughput was not measured here.
