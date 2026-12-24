@@ -20,7 +20,9 @@ role may delete from `schema_migrations`, ...). The tests of the server process 
     $ composer check
     PASS  34 files            (Pint)
     [OK] No errors            (PHPStan, level 8, also on the tests)
-    OK (46 tests, 343 assertions)   Time: 00:20
+    OK (47 tests, 349 assertions)   Time: 00:21
+
+The 47th test and its fix came after the review: a request without a database answers 503, before it was 500.
 
 `composer audit`: no advisories. `actionlint` accepts `ci.yml`, and its commands ran on the PC in a clean copy. The outbox
 migration contains `infra/relay/schema/outbox.sql` byte for byte.
