@@ -18,7 +18,7 @@ The tests came with the copy, so there was no red run against an empty applicati
 **One change to the copy.** Nest accepts a form as well as JSON, and ignores a body of any other type. Compared with the Laravel
 version, a ping sent as a form was stored and answered 202, a text body got 422, and `null` and `"x"`, which are JSON, got 400.
 Both new tests were red (`202 !== 400`, `400 !== 422`). Now `main.ts` reads every body as JSON: not JSON is 400, JSON that is no
-ping is 422. **`pricing` still has this fault.**
+ping is 422. `pricing` has the same change since 2026-12-26 (ECM-53).
 
 **Do the tests notice a defect?** Made on purpose, one at a time:
 
@@ -97,10 +97,33 @@ Eight pings of different ids at once, the built image, limits as in production:
 | **the same, then `docker stop`**                        | **8.3 s, exit code 1**, log line `A request did not end in time`                                                                                |
 | collector refuses connections, 300 pings, `docker stop` | 1.5 s, exit code 0                                                                                                                              |
 
-The bold line is a fault that `pricing` shares, because the code is the same. All requests had ended; what did not end is the
-sending of traces: they go in groups of 512, and each group waits 2 s for the collector. The comment in `main.ts` and the
-README count 2 s for all of them. It stays below the 10 s of the contract and loses only traces, but the exit code and the log
-line are wrong. Not fixed here, so that all services get the same fix.
+The bold line was a fault that `pricing` shared. Fixed since, see the next section.
+
+## A stop while the trace collector is away (2026-12-26, ECM-53)
+
+300 pings (1,800 spans), then SIGTERM. Time of each step of `stop()` in `main.ts`:
+
+| Collector               | Closing the application | Last traces, before | Exit code | Last traces, now | Exit code |
+| ----------------------- | ----------------------- | ------------------- | --------- | ---------------- | --------- |
+| works                   | 2 ms                    | 3 ms                | 0         | 4 ms             | 0         |
+| refuses the connection  | 2 ms                    | 1.1 s               | 0         | 1.1 s            | 0         |
+| takes it, never answers | 2 ms                    | 2.0 s               | 0         | 2.0 s            | 0         |
+| packets dropped         | 4 ms                    | **cut at 8 s**      | **1**     | 2.0 s            | 0         |
+
+The first explanation, groups of 512 spans that wait for each other, was wrong: on a stop the SDK sends all groups at once.
+The time limit of the exporter (`timeoutMillis: 2000`) goes to `request.setTimeout()` of Node.js, and that clock starts when the
+connection is open. Tried alone with the same kind of agent and a limit of 500 ms: 504 ms when the connection was taken. When the
+connection never opened it did not fire at all; the attempt ended after 21 s on the network of the PC, and after 129 s against a
+process with a full queue. So only a collector that cannot be reached held up the stop, also with 60 pings. `main.ts` now gives
+the whole step 2 s, and ends with code 0 and a warning when something was not sent.
+
+Tests in `test/shutdown.test.ts`, with a collector whose process hangs. Once its queue is full the kernel ignores new
+connections, the same as a network that drops packets. Before the fix that test was red (`1 !== 0`). The one with a taken
+connection already stopped in time. Defects made on purpose: a limit of 0 turns "sends every waiting trace" red, 4 s turns
+"does not even take the connection" red.
+
+Still open: a request that needs more than 6 s of the stop and a collector that is away, both at once, reach the limit of 8 s. Then
+the exit code is 1 and the log line blames the request.
 
 ## Compared with the Laravel version
 
