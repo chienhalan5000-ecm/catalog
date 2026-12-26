@@ -59,7 +59,8 @@ Rules that are easy to miss:
 - Errors: throw a Nest `HttpException`; its text goes to the client. Any other error becomes a 500 without details.
 - No answer from the database becomes a 503 by itself. The change may or may not be stored, because even a COMMIT can go
   unanswered. The caller may repeat the request, so a write that must not happen twice needs a key that recognises the repeat.
-- A Kafka consumer has to stop within 6 s: `main.ts` ends the process after 8 s, and sending the last traces can take 2 s.
+- A Kafka consumer has to stop within 6 s: `main.ts` ends the process after 8 s, and gives the last traces 2 s. What the
+  collector has not taken by then is lost, with the log line `The last traces were not sent in time`.
 - Logs: `new Logger(Name)`, then `logger.error('What failed', error, { order_id })`. Never log a payload or personal data.
 - Raw `sql` is not checked by the compiler, so it needs a test.
 - Never use `import type` for a class that Nest injects.
