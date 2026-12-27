@@ -1,5 +1,8 @@
 # Results
 
+Since ECM-57 the technical code and its tests are in [nest-platform](https://github.com/chienhalan5000-ecm/nest-platform). Files named
+below that are no longer here, such as `database.module.ts` and `test/outage.test.ts`, are there.
+
 Measured 2026-12-24 on the PC (16 vCPU, 15 GB RAM, Docker 29.8), which other containers used at the same time, so times are
 rough. The code is a copy of `pricing` at commit `a6dcb3a`, renamed, with one change (below). Versions, the choice of every
 tool and the review of this shape are in `pricing/RESULTS.md` and were not repeated. `db/` is the one of the Laravel version,
